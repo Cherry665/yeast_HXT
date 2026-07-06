@@ -211,11 +211,11 @@ iqtree3 -s all_trimmed.fasta -m MFP -bb 1000 -nt AUTO
 nw_reroot  all_trimmed.fasta.treefile S_pombe_CAA21117.1 > hxt_HGT_reroot_ML.treefile
 ```
 
-## S288C family
+## HXT family
 ```bash
 cd ~/yeast_HXT/
-mkdir -p S288C_family/tree
-cd S288C_family
+mkdir -p HXT_family/tree
+cd HXT_family
 
 # 提取 S288C HXT 家族蛋白序列并修改描述行
 cd tree
@@ -230,7 +230,7 @@ trimal -in S288C_HXT1_17_aligned.fasta -out S288C_HXT1_17_trimmed.fasta -automat
 iqtree3 -s S288C_HXT1_17_trimmed.fasta -m MFP -bb 1000 -nt AUTO -st AA
 
 # HMM
-mkdir -p S288C_family/hmm
+mkdir -p HXT_family/hmm
 cd hmm
 # 下载共有的 model -- Sugar_tr
 wget https://www.ebi.ac.uk/interpro/wwwapi//entry/pfam/PF00083?annotation=hmm -O Sugar_tr.hmm.gz
@@ -264,4 +264,50 @@ mafft --auto s288c_hxt_final_seqs.fa > s288c_hxt_final_seqs_aligned.fasta
 trimal -in s288c_hxt_final_seqs_aligned.fasta -out s288c_hxt_final_seqs_trimmed.fasta -automated1
 awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=substr($1,2); if(id in map) $1=$1"_"map[id]} {print}' ../SGD_Mapping.tsv s288c_hxt_final_seqs_trimmed.fasta > s288c_hxt_final_seqs_trimmed_mapped.fasta
 iqtree3 -s s288c_hxt_final_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
+
+
+mkdir -p HXT_family/subtree
+cd HXT_family
+
+# 提取每个 clade 的菌株名单
+## 循环处理每一个 Clade
+tail -n +2 strain_info.txt | awk -F'\t' '{print $2}' | sort -u | while read -r clade; do
+    ## 如果整行为空则跳过
+    if [ -z "$clade" ]; then continue; fi
+    ## 提取当前 Clade 的所有菌株名单并排序
+    tail -n +2 strain_info.txt | awk -F'\t' -v c="$clade" '$2==c {print $1}' | sort > subtree/$clade"_namelist.txt"
+done
+
+# 将物种树还原成距离矩阵
+pgr nwk distance busco_S_cerevisiae_strain_tree_859.newick --mode pairwise -I > subtree/species_distance.tsv
+
+# 过滤出每个 clade 的距离矩阵
+for namelist in subtree/*_namelist.txt; do
+    clade=$(basename "$namelist" _namelist.txt)
+    awk 'NR==FNR {list[$1]; next} ($1 in list) && ($2 in list)' "$namelist" subtree/species_distance.tsv > subtree/${clade}_distance.tsv
+done
+
+# 寻找代表菌株
+echo -e "Clade\tMedoid_Strain\tAvg_Distance" > subtree/all_clades_medoids.tsv
+for matrix in subtree/*_distance.tsv; do
+    # 排除刚建好的总表文件本身，防止它误入循环
+    if [[ "$matrix" == *"all_clades_medoids.tsv"* ]]; then continue; fi
+    
+    # 提取 Clade 的名字（例如把 subtree/wild_distance.tsv 变成 wild）
+    clade=$(basename "$matrix" _distance.tsv)
+    
+    # 执行你给出的 awk + sort + head 核心流水线，并把胜出者的“名字”和“平均距离”存入临时变量
+    res=$(awk '{sum[$1]+=$3; count[$1]++} END {for (strain in sum) print strain, sum[strain]/count[strain]}' "$matrix" | sort -k2,2n | head -n 1)
+    
+    # 把变量拆解成具体的菌株 ID 和数值
+    strain_id=$(echo "$res" | awk '{print $1}')
+    avg_dist=$(echo "$res" | awk '{print $2}')
+    
+    # 顺手把结果漂亮地追加到总表里
+    echo -e "${clade}\t${strain_id}\t${avg_dist}" >> subtree/all_clades_medoids.tsv
+done
+
+# 3. 大功告成，直接在终端把最终的荣耀榜打印出来
+echo -e "\n📊 [11个Clade代表株筛选完成] 最终汇总结果如下："
+cat subtree/all_clades_medoids.tsv
 ```
