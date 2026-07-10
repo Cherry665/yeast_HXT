@@ -229,6 +229,36 @@ mafft --auto S288C_HXT1_17.faa > S288C_HXT1_17_aligned.fasta
 trimal -in S288C_HXT1_17_aligned.fasta -out S288C_HXT1_17_trimmed.fasta -automated1
 iqtree3 -s S288C_HXT1_17_trimmed.fasta -m MFP -bb 1000 -nt AUTO -st AA
 
+# hmmscan
+wget https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.hmm.gz
+gzip -d Pfam-A.hmm.gz
+hmmpress Pfam-A.hmm
+
+hmmscan --cpu 8 \
+        --domtblout hxt_domain_architecture.txt \
+        Pfam-A.hmm \
+        S288C_HXT1_17.faa \
+        > hmmscan_detail.log
+
+python3 get_combinations.py
+# YDL245C_HXT15        | Sugar_tr + MFS_1 + Pox_A14 + Pox_A14 + Pox_A14 + Pox_A14 + MFS_1 + DrpB
+# YDR342C_HXT7         | Sugar_tr + MFS_1 + MFS_1
+# YDR343C_HXT6         | Sugar_tr + MFS_1 + MFS_1
+# YDR345C_HXT3         | Sugar_tr + MFS_1 + MFS_1
+# YEL069C_HXT13        | Sugar_tr + MFS_1 + TRI12 + Pox_A14 + Pox_A14 + MFS_1 + Pox_A14 + DrpB
+# YFL011W_HXT10        | Sugar_tr + MFS_1 + DUF4293 + DUF4293 + MFS_1
+# YHR092C_HXT4         | Sugar_tr + MFS_1 + MFS_1
+# YHR094C_HXT1         | Sugar_tr + MFS_1 + MFS_1
+# YHR096C_HXT5         | Sugar_tr + MFS_1 + U83 + DUF4293 + U83 + DUF4293 + MFS_1
+# YIL170W_HXT12        | Sugar_tr + MFS_1 + MFS_1
+# YJL214W_HXT8         | Sugar_tr + MFS_1 + CaKB + MFS_1
+# YJL219W_HXT9         | Sugar_tr + MFS_1 + MFS_1
+# YJR158W_HXT16        | Sugar_tr + MFS_1 + Pox_A14 + Pox_A14 + Pox_A14 + Pox_A14 + MFS_1 + DrpB
+# YMR011W_HXT2         | Sugar_tr + MFS_1 + DUF4293 + DUF4293 + DUF4293 + MFS_1
+# YNL318C_HXT14        | Sugar_tr + MFS_1 + MFS_1
+# YNR072W_HXT17        | Sugar_tr + MFS_1 + TRI12 + Pox_A14 + Pox_A14 + MFS_1 + Pox_A14 + DrpB
+# YOL156W_HXT11        | Sugar_tr + MFS_1 + MFS_1
+
 # HMM
 mkdir -p HXT_family/hmm
 cd hmm
@@ -266,7 +296,7 @@ awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=s
 iqtree3 -s s288c_hxt_final_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
 
 
-mkdir -p HXT_family/subtree
+mkdir -p HXT_family/rep_strains
 cd HXT_family
 
 # 提取每个 clade 的菌株名单
@@ -275,39 +305,103 @@ tail -n +2 strain_info.txt | awk -F'\t' '{print $2}' | sort -u | while read -r c
     ## 如果整行为空则跳过
     if [ -z "$clade" ]; then continue; fi
     ## 提取当前 Clade 的所有菌株名单并排序
-    tail -n +2 strain_info.txt | awk -F'\t' -v c="$clade" '$2==c {print $1}' | sort > subtree/$clade"_namelist.txt"
+    tail -n +2 strain_info.txt | awk -F'\t' -v c="$clade" '$2==c {print $1}' | sort > rep_strains/$clade"_namelist.txt"
 done
 
 # 将物种树还原成距离矩阵
-pgr nwk distance busco_S_cerevisiae_strain_tree_859.newick --mode pairwise -I > subtree/species_distance.tsv
+pgr nwk distance busco_S_cerevisiae_strain_tree_859.newick --mode pairwise -I > rep_strains/species_distance.tsv
 
 # 过滤出每个 clade 的距离矩阵
-for namelist in subtree/*_namelist.txt; do
+for namelist in rep_strains/*_namelist.txt; do
     clade=$(basename "$namelist" _namelist.txt)
-    awk 'NR==FNR {list[$1]; next} ($1 in list) && ($2 in list)' "$namelist" subtree/species_distance.tsv > subtree/${clade}_distance.tsv
+    awk 'NR==FNR {list[$1]; next} ($1 in list) && ($2 in list)' "$namelist" rep_strains/species_distance.tsv > rep_strains/${clade}_distance.tsv
 done
 
 # 寻找代表菌株
-echo -e "Clade\tMedoid_Strain\tAvg_Distance" > subtree/all_clades_medoids.tsv
-for matrix in subtree/*_distance.tsv; do
-    # 排除刚建好的总表文件本身，防止它误入循环
-    if [[ "$matrix" == *"all_clades_medoids.tsv"* ]]; then continue; fi
-    
-    # 提取 Clade 的名字（例如把 subtree/wild_distance.tsv 变成 wild）
+echo -e "Clade\tMedoid_Strain\tAvg_Distance" > rep_strains/all_clades_medoids.tsv
+for matrix in rep_strains/*_distance.tsv; do
+    if [[ "$matrix" == *"species_distance.tsv"* ]]; then continue; fi
     clade=$(basename "$matrix" _distance.tsv)
-    
-    # 执行你给出的 awk + sort + head 核心流水线，并把胜出者的“名字”和“平均距离”存入临时变量
+
     res=$(awk '{sum[$1]+=$3; count[$1]++} END {for (strain in sum) print strain, sum[strain]/count[strain]}' "$matrix" | sort -k2,2n | head -n 1)
-    
-    # 把变量拆解成具体的菌株 ID 和数值
+
     strain_id=$(echo "$res" | awk '{print $1}')
     avg_dist=$(echo "$res" | awk '{print $2}')
-    
-    # 顺手把结果漂亮地追加到总表里
-    echo -e "${clade}\t${strain_id}\t${avg_dist}" >> subtree/all_clades_medoids.tsv
+
+    echo -e "${clade}\t${strain_id}\t${avg_dist}" >> rep_strains/all_clades_medoids.tsv
 done
 
-# 3. 大功告成，直接在终端把最终的荣耀榜打印出来
-echo -e "\n📊 [11个Clade代表株筛选完成] 最终汇总结果如下："
-cat subtree/all_clades_medoids.tsv
+# 提取代表菌株蛋白序列
+mkdir -p rep_strains/rep_strains_proteins
+cp S288C.faa rep_strains/rep_strains_proteins
+tail -n +2 rep_strains/all_clades_medoids.tsv | cut -f 2 | while read strain; do
+        cp ./protein/${strain}.faa rep_strains/rep_strains_proteins
+done
+
+# HMM 扫描
+cp hmm/Sugar_tr.hmm rep_strains/rep_strains_proteins
+cd rep_strains/rep_strains_proteins
+
+for faa in ./*.faa; do
+    strain=$(basename "${faa}" .faa)
+    faa_file="$(pwd)/${strain}.faa"
+    mkdir -p "${strain}"
+    cd "${strain}"
+    hmmsearch --tblout r1_hits.txt ../Sugar_tr.hmm "${faa_file}"
+    grep -v '^#' r1_hits.txt | awk '$5 < 1e-20 {print $1}' > r1_ids.txt
+    
+    if [ ! -s r1_ids.txt ]; then
+        cd ..
+        continue
+    fi
+    
+    hnsm some "${faa_file}" r1_ids.txt -o r1_seqs.fa
+    mafft --auto r1_seqs.fa > r1_aligned.fa
+    hmmbuild HXT_v1.hmm r1_aligned.fa
+
+    hmmsearch --tblout r2_hits.txt HXT_v1.hmm "${faa_file}"
+    grep -v '^#' r2_hits.txt | awk '$5 < 1e-115 {print $1}' > r2_ids.txt
+    
+    if [ ! -s r2_ids.txt ]; then
+        cd ..
+        continue
+    fi
+    
+    hnsm some "${faa_file}" r2_ids.txt -o r2_seqs.fa
+    mafft --auto r2_seqs.fa > r2_aligned.fa
+    hmmbuild HXT_v2.hmm r2_aligned.fa
+
+    hmmsearch --tblout r3_final_hits.txt HXT_v2.hmm "${faa_file}"
+    grep -v '^#' r3_final_hits.txt | awk '$5 < 1e-115 {print $1, $5}' > "${strain}_hxt_final_list.txt"
+    grep -v '^#' r3_final_hits.txt | awk '$5 < 1e-115 {print $1}' > "${strain}_hxt_final_ids.txt"
+    hnsm some "${faa_file}" "${strain}_hxt_final_ids.txt" -o "${strain}_hxt_final_seqs.fa"
+    cd ..
+done
+
+wc -l */*_hxt_final_ids.txt
+#  27 AFD/AFD_hxt_final_ids.txt
+#  26 ANN.HP2/ANN.HP2_hxt_final_ids.txt
+#  25 APQ/APQ_hxt_final_ids.txt
+#  29 AVH/AVH_hxt_final_ids.txt
+#  23 AVN/AVN_hxt_final_ids.txt
+#  24 BGN_3a/BGN_3a_hxt_final_ids.txt
+#  30 CGC/CGC_hxt_final_ids.txt
+#  27 CLV.HP2/CLV.HP2_hxt_final_ids.txt
+#  22 CPI.HP1/CPI.HP1_hxt_final_ids.txt
+#  32 S288C/S288C_hxt_final_ids.txt
+#  27 SACE_YAB/SACE_YAB_hxt_final_ids.txt
+#  30 SACE_YCU/SACE_YCU_hxt_final_ids.txt
+# 322 total
+
+# 提取所有蛋白序列
+cat */*_hxt_final_seqs.fa > all_hmm_seqs.fa
+
+# 建树
+mkdir -p tree
+cd tree
+mv ../all_hmm_seqs.fa .
+mafft --auto all_hmm_seqs.fa > all_hmm_seqs_aligned.fasta
+trimal -in all_hmm_seqs_aligned.fasta -out all_hmm_seqs_trimmed.fasta -automated1
+awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=substr($1,2); if(id in map) $1=$1"_"map[id]} {print}' SGD_Mapping.tsv all_hmm_seqs_trimmed.fasta > all_hmm_seqs_trimmed_mapped.fasta
+iqtree3 -s all_hmm_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
 ```
