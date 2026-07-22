@@ -259,45 +259,58 @@ python3 get_combinations.py
 # YNR072W_HXT17        | Sugar_tr + MFS_1 + TRI12 + Pox_A14 + Pox_A14 + MFS_1 + Pox_A14 + DrpB
 # YOL156W_HXT11        | Sugar_tr + MFS_1 + MFS_1
 
-# HMM
-mkdir -p HXT_family/hmm
-cd hmm
-# 下载共有的 model -- Sugar_tr
-wget https://www.ebi.ac.uk/interpro/wwwapi//entry/pfam/PF00083?annotation=hmm -O Sugar_tr.hmm.gz
-gzip -d Sugar_tr.hmm.gz
-# 基于隐马尔可夫模型（HMM）在 S288C 蛋白序列中搜索同源基因，第 1 次 HMM 扫描
-hmmsearch --tblout r1_hits.txt Sugar_tr.hmm ../S288C.faa
-# 过滤（E-value < 1e-20）并提取蛋白序列 ID
-grep -v '^#' r1_hits.txt | awk '$5 < 1e-20 {print $1}' > r1_ids.txt
-# 提取对应的蛋白质序列
-hnsm some ../S288C.faa r1_ids.txt -o r1_seqs.fa
-# 多序列比对
-mafft --auto r1_seqs.fa > r1_aligned.fa
-# 根据比对结果，构建 S288C HXT_v1.hmm 模型
-hmmbuild HXT_v1.hmm r1_aligned.fa
+# blastp
+mkdir -p blastp
+cd blastp
+# 以 HXT 家族 20 个基因为起始查询序列
+hnsm some S288C.faa query_list.txt -o query_seq.fa
+# 建立临时工作目录并建库
+mkdir -p search_tmp
+makeblastdb -in S288C.faa -dbtype prot -out search_tmp/s288c_db
 
-# 第 2 次 HMM 扫描
-hmmsearch --tblout r2_hits.txt HXT_v1.hmm ../S288C.faa
-grep -v '^#' r2_hits.txt | awk '$5 < 1e-115 {print $1}' > r2_ids.txt
-hnsm some ../S288C.faa r2_ids.txt -o r2_seqs.fa
-mafft --auto r2_seqs.fa > r2_aligned.fa
-hmmbuild HXT_v2.hmm r2_aligned.fa
+# 第一轮 blastp
+blastp -query query_seq.fa \
+       -db search_tmp/s288c_db \
+       -outfmt "6 qseqid sseqid pident qcovs evalue" \
+       -num_threads 4 | \
+awk '$5 <= 1e-10 {print $2}' | \
+sort -u \
+> search_tmp/r1_ids.txt
+hnsm some S288C.faa search_tmp/r1_ids.txt -o search_tmp/r1_seqs.fa
 
-# 第 3 次 HMM 扫描
-hmmsearch --tblout r3_final_hits.txt HXT_v2.hmm ../S288C.faa
-grep -v '^#' r3_final_hits.txt | awk '$5 < 1e-115 {print $1, $5}' > s288c_hxt_final_list.txt
-grep -v '^#' r3_final_hits.txt | awk '$5 < 1e-115 {print $1}' > s288c_hxt_final_ids.txt
-hnsm some ../S288C.faa s288c_hxt_final_ids.txt -o s288c_hxt_final_seqs.fa
+# 第二轮 blastp
+blastp -query search_tmp/r1_seqs.fa \
+       -db search_tmp/s288c_db \
+       -outfmt "6 qseqid sseqid pident qcovs evalue" \
+       -num_threads 4 | \
+awk '$5 <= 1e-10 {print $2}' | \
+sort -u \
+> search_tmp/r2_ids.txt
+hnsm some S288C.faa search_tmp/r2_ids.txt -o search_tmp/r2_seqs.fa
+
+# 第三轮 blastp
+blastp -query search_tmp/r2_seqs.fa \
+       -db search_tmp/s288c_db \
+       -outfmt "6 qseqid sseqid pident qcovs evalue" \
+       -num_threads 4 | \
+awk '$5 <= 1e-10 {print $2}' | \
+sort -u \
+> search_tmp/r3_ids.txt
+hnsm some S288C.faa search_tmp/r3_ids.txt -o search_tmp/r3_seqs.fa
+
+# 最后进行一次 hmmsearch
+hmmsearch --tblout search_tmp/hmm_hits.txt Sugar_tr.hmm search_tmp/r3_seqs.fa
+grep -v '^#' search_tmp/hmm_hits.txt | awk '$5 < 1e-22 {print $1}' > search_tmp/hmm_ids.txt
+hnsm some S288C.faa search_tmp/hmm_ids.txt -o s288c_hmm_seqs.fa
 
 # 建树
-mafft --auto s288c_hxt_final_seqs.fa > s288c_hxt_final_seqs_aligned.fasta
-trimal -in s288c_hxt_final_seqs_aligned.fasta -out s288c_hxt_final_seqs_trimmed.fasta -automated1
-awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=substr($1,2); if(id in map) $1=$1"_"map[id]} {print}' ../SGD_Mapping.tsv s288c_hxt_final_seqs_trimmed.fasta > s288c_hxt_final_seqs_trimmed_mapped.fasta
-iqtree3 -s s288c_hxt_final_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
+mkdir -p tree
+mafft --auto s288c_hmm_seqs.fa > tree/s288c_hmm_seqs_aligned.fasta
+trimal -in tree/s288c_hmm_seqs_aligned.fasta -out tree/s288c_hmm_seqs_trimmed.fasta -automated1
+awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=substr($1,2); if(id in map) $1=$1"_"map[id]} {print}' SGD_Mapping.tsv tree/s288c_hmm_seqs_trimmed.fasta > tree/s288c_hmm_seqs_trimmed_mapped.fasta
+iqtree3 -s tree/s288c_hmm_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
 
-
-mkdir -p HXT_family/rep_strains
-cd HXT_family
+mkdir -p rep_strains
 
 # 提取每个 clade 的菌株名单
 ## 循环处理每一个 Clade
@@ -338,70 +351,429 @@ tail -n +2 rep_strains/all_clades_medoids.tsv | cut -f 2 | while read strain; do
         cp ./protein/${strain}.faa rep_strains/rep_strains_proteins
 done
 
-# HMM 扫描
-cp hmm/Sugar_tr.hmm rep_strains/rep_strains_proteins
+# 对代表菌株进行 blastp 和 hmmsearch
 cd rep_strains/rep_strains_proteins
+for faa_file in ./*.faa; do
+    strain=$(basename "$faa_file" .faa)
+    echo "正在处理菌株: $strain"
 
-for faa in ./*.faa; do
-    strain=$(basename "${faa}" .faa)
-    faa_file="$(pwd)/${strain}.faa"
-    mkdir -p "${strain}"
-    cd "${strain}"
-    hmmsearch --tblout r1_hits.txt ../Sugar_tr.hmm "${faa_file}"
-    grep -v '^#' r1_hits.txt | awk '$5 < 1e-20 {print $1}' > r1_ids.txt
+    strain_tmp="${strain}_tmp"
+    mkdir -p "$strain_tmp"
+    makeblastdb -in "$faa_file" -dbtype prot -out "${strain_tmp}/${strain}_db"
+
+    blastp -query query_seq.fa \
+           -db "${strain_tmp}/${strain}_db" \
+           -outfmt "6 qseqid sseqid pident qcovs evalue" \
+           -num_threads 4 | \
+    awk '$5 <= 1e-10 {print $2}' | \
+    sort -u > "${strain_tmp}/r1_ids.txt"
     
-    if [ ! -s r1_ids.txt ]; then
-        cd ..
+    if [ ! -s "${strain_tmp}/r1_ids.txt" ]; then
+        continue
+    fi
+
+    hnsm some "$faa_file" "${strain_tmp}/r1_ids.txt" -o "${strain_tmp}/r1_seqs.fa"
+
+    blastp -query "${strain_tmp}/r1_seqs.fa" \
+           -db "${strain_tmp}/${strain}_db" \
+           -outfmt "6 qseqid sseqid pident qcovs evalue" \
+           -num_threads 4 | \
+    awk '$5 <= 1e-10 {print $2}' | \
+    sort -u > "${strain_tmp}/r2_ids.txt"
+    
+    if [ ! -s "${strain_tmp}/r2_ids.txt" ]; then
         continue
     fi
     
-    hnsm some "${faa_file}" r1_ids.txt -o r1_seqs.fa
-    mafft --auto r1_seqs.fa > r1_aligned.fa
-    hmmbuild HXT_v1.hmm r1_aligned.fa
-
-    hmmsearch --tblout r2_hits.txt HXT_v1.hmm "${faa_file}"
-    grep -v '^#' r2_hits.txt | awk '$5 < 1e-115 {print $1}' > r2_ids.txt
+    hnsm some "$faa_file" "${strain_tmp}/r2_ids.txt" -o "${strain_tmp}/r2_seqs.fa"
     
-    if [ ! -s r2_ids.txt ]; then
-        cd ..
+    blastp -query "${strain_tmp}/r2_seqs.fa" \
+           -db "${strain_tmp}/${strain}_db" \
+           -outfmt "6 qseqid sseqid pident qcovs evalue" \
+           -num_threads 4 | \
+    awk '$5 <= 1e-10 {print $2}' | \
+    sort -u > "${strain_tmp}/r3_ids.txt"
+    
+    if [ ! -s "${strain_tmp}/r3_ids.txt" ]; then
         continue
     fi
-    
-    hnsm some "${faa_file}" r2_ids.txt -o r2_seqs.fa
-    mafft --auto r2_seqs.fa > r2_aligned.fa
-    hmmbuild HXT_v2.hmm r2_aligned.fa
 
-    hmmsearch --tblout r3_final_hits.txt HXT_v2.hmm "${faa_file}"
-    grep -v '^#' r3_final_hits.txt | awk '$5 < 1e-115 {print $1, $5}' > "${strain}_hxt_final_list.txt"
-    grep -v '^#' r3_final_hits.txt | awk '$5 < 1e-115 {print $1}' > "${strain}_hxt_final_ids.txt"
-    hnsm some "${faa_file}" "${strain}_hxt_final_ids.txt" -o "${strain}_hxt_final_seqs.fa"
-    cd ..
+    hnsm some "$faa_file" "${strain_tmp}/r3_ids.txt" -o "${strain_tmp}/r3_seqs.fa"
+    
+    hmmsearch --tblout "${strain_tmp}/hmm_hits.txt" Sugar_tr.hmm "${strain_tmp}/r3_seqs.fa"
+    grep -v '^#' "${strain_tmp}/hmm_hits.txt" | awk '$5 < 1e-22 {print $1}' > "${strain_tmp}/hmm_ids.txt"
+    
+    if [ -s "${strain_tmp}/hmm_ids.txt" ]; then
+        hnsm some "$faa_file" "${strain_tmp}/hmm_ids.txt" -o "${strain_tmp}/${strain}_hmm_seqs.fa"
+    fi
 done
 
-wc -l */*_hxt_final_ids.txt
-#  27 AFD/AFD_hxt_final_ids.txt
-#  26 ANN.HP2/ANN.HP2_hxt_final_ids.txt
-#  25 APQ/APQ_hxt_final_ids.txt
-#  29 AVH/AVH_hxt_final_ids.txt
-#  23 AVN/AVN_hxt_final_ids.txt
-#  24 BGN_3a/BGN_3a_hxt_final_ids.txt
-#  30 CGC/CGC_hxt_final_ids.txt
-#  27 CLV.HP2/CLV.HP2_hxt_final_ids.txt
-#  22 CPI.HP1/CPI.HP1_hxt_final_ids.txt
-#  32 S288C/S288C_hxt_final_ids.txt
-#  27 SACE_YAB/SACE_YAB_hxt_final_ids.txt
-#  30 SACE_YCU/SACE_YCU_hxt_final_ids.txt
-# 322 total
+wc -l *_tmp/hmm_ids.txt
+# 31 AFD_tmp/hmm_ids.txt
+# 30 ANN.HP2_tmp/hmm_ids.txt
+# 27 APQ_tmp/hmm_ids.txt
+# 30 AVH_tmp/hmm_ids.txt
+# 26 AVN_tmp/hmm_ids.txt
+# 33 BGN_3a_tmp/hmm_ids.txt
+# 34 CGC_tmp/hmm_ids.txt
+# 30 CLV.HP2_tmp/hmm_ids.txt
+# 22 CPI.HP1_tmp/hmm_ids.txt
+# 34 S288C_tmp/hmm_ids.txt
+# 35 SACE_YAB_tmp/hmm_ids.txt
+# 31 SACE_YCU_tmp/hmm_ids.txt
 
 # 提取所有蛋白序列
-cat */*_hxt_final_seqs.fa > all_hmm_seqs.fa
+mkdir -p tree
+cat *_tmp/*_hmm_seqs.fa > tree/all_hmm_seqs.fa
 
 # 建树
-mkdir -p tree
 cd tree
-mv ../all_hmm_seqs.fa .
 mafft --auto all_hmm_seqs.fa > all_hmm_seqs_aligned.fasta
 trimal -in all_hmm_seqs_aligned.fasta -out all_hmm_seqs_trimmed.fasta -automated1
 awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=substr($1,2); if(id in map) $1=$1"_"map[id]} {print}' SGD_Mapping.tsv all_hmm_seqs_trimmed.fasta > all_hmm_seqs_trimmed_mapped.fasta
 iqtree3 -s all_hmm_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
+
+# 和其他酵母
+mkdir -p others/species_tree
+cd others/species_tree
+
+# 下载 NCBI 酵母菌科物种的蛋白序列，去掉一个存在争议的、酿酒酵母和马克斯克鲁维酵母共 37 个，加上需要研究的酵母共 42 个
+datasets download genome taxon Saccharomycetaceae \
+  --reference \
+  --include protein \
+  --filename saccharomycetaceae_ref_pep.zip
+unzip saccharomycetaceae_ref_pep.zip -d saccharomycetaceae_ref_pep
+
+dataformat tsv genome \
+  --inputfile saccharomycetaceae_ref_pep/ncbi_dataset/data/assembly_data_report.jsonl \
+  --fields accession,organism-name,organism-infraspecific-strain | 
+  cut -f 1,2 > mapping.tsv
+
+# 改名
+tail -n +2 mapping.tsv | while IFS=$'\t' read -r accession org_name rest; do
+    clean_name=$(echo "$org_name" | tr -s ' /' '_' | tr -d '()')
+    if [ -d "./saccharomycetaceae_ref_pep/ncbi_dataset/data/$accession" ]; then
+        find "./saccharomycetaceae_ref_pep/ncbi_dataset/data/$accession" -maxdepth 1 -name "*.faa" | while read -r faa_file; do
+            mv "$faa_file" "./saccharomycetaceae_ref_pep/ncbi_dataset/data/$accession/${clean_name}.faa"
+        done
+
+        mv "./saccharomycetaceae_ref_pep/ncbi_dataset/data/$accession" "./saccharomycetaceae_ref_pep/ncbi_dataset/data/$clean_name"
+    fi
+done
+mv ./saccharomycetaceae_ref_pep/ncbi_dataset/data/* .
+rm -fr saccharomycetaceae_ref_pep
+rm mapping.tsv
+
+mkdir -p ASSEMBLY
+mv *_*/ ASSEMBLY/
+
+# 生成 yeast.assembly.tsv
+echo -e "#name\tftp_path\tbiosample\tspecies\tassembly_level" > yeast.assembly.tsv
+for dir in ./ASSEMBLY/*/; do
+    folder_name=$(basename "$dir")
+    echo -e "${folder_name}\tlocal\t-\t${folder_name}\tChromosome" >> yeast.assembly.tsv
+done
+
+# species tree
+echo -e "#name\tftp_path\tbiosample\tspecies\tassembly_level" > yeast.assembly.tsv
+for dir in ./ASSEMBLY/*/; do
+    folder_name=$(basename "$dir")
+    echo -e "${folder_name}\tlocal\t-\t${folder_name}\tChromosome" >> yeast.assembly.tsv
+done
+
+nwr template ./summary/Trichoderma.assembly.tsv \
+    --pro
+bash Protein/collect.sh
+bash Protein/cluster.sh
+bash Protein/info.sh
+
+curl -L https://busco-data.ezlab.org/v5/data/lineages/fungi_odb10.2024-01-08.tar.gz | tar xvz
+mv fungi_odb10/ BUSCO
+
+# 在每个物种的蛋白质组中，找到与 BUSCO（真菌通用单拷贝直系同源基因库）匹配的序列，格式化输出 BUSCO marker - 蛋白 ID 映射表
+cat Protein/species-f.tsv |
+    tsv-select -f 2 |
+    rgr dedup stdin |
+while read SPECIES; do
+    if [[ -s Protein/"${SPECIES}"/busco.tsv ]]; then
+        continue
+    fi
+    if [[ ! -f Protein/"${SPECIES}"/rep_seq.fa.gz ]]; then
+        continue
+    fi
+
+    echo >&2 "${SPECIES}"
+
+    cat BUSCO/scores_cutoff |
+        parallel --colsep '\s+' --no-run-if-empty --linebuffer -k -j 4 "
+            gzip -dcf Protein/${SPECIES}/rep_seq.fa.gz |
+                hmmsearch -T {2} --domT {2} --noali --notextw BUSCO/hmms/{1}.hmm - |
+                grep '>>' |
+                perl -nl -e ' m(>>\s+(\S+)) and printf qq(%s\t%s\n), q({1}), \$1; '
+        " \
+        > Protein/${SPECIES}/busco.tsv
+done
+
+# 统计每个 BUSCO marker 出现的次数，计算下四分位数、中位数和上四分位数
+fd --full-path "Protein/.+/busco.tsv" -X cat |
+    tsv-summarize --group-by 1 --count |
+    tsv-summarize --quantile 2:0.25,0.5,0.75
+# 41      42      43
+
+# 筛选 BUSCO marker
+fd --full-path "Protein/.+/busco.tsv" -X cat |
+    tsv-summarize --group-by 1 --count |
+    tsv-filter --invert --ne 2:42 |
+    cut -f 1 \
+    > Protein/marker.omit.lst
+
+# 提取所有 BUSCO marker 列表
+cat BUSCO/scores_cutoff |
+    parallel --colsep '\s+' --no-run-if-empty --linebuffer -k -j 1 "
+        echo {1}
+    " \
+    > Protein/marker.lst
+
+wc -l Protein/marker.lst Protein/marker.omit.lst
+# 758 Protein/marker.lst
+# 232 Protein/marker.omit.lst
+
+# 去掉需要去除的基因，生成单拷贝基因列表
+# 在本地 SQLite 数据库中，将 BUSCO Marker 的身份（ID）与实际的蛋白质序列建立“强关联”索引
+cat Protein/species-f.tsv |
+    tsv-select -f 2 |
+    rgr dedup stdin |
+while read SPECIES; do
+    if [[ ! -s Protein/"${SPECIES}"/busco.tsv ]]; then
+        continue
+    fi
+    if [[ ! -f Protein/"${SPECIES}"/seq.sqlite ]]; then
+        continue
+    fi
+
+    echo >&2 "${SPECIES}"
+
+    cat Protein/"${SPECIES}"/busco.tsv |
+        grep -v -Fw -f Protein/marker.omit.lst \
+        > Protein/"${SPECIES}"/busco.sc.tsv
+
+    nwr seqdb -d Protein/${SPECIES} --rep f3=Protein/${SPECIES}/busco.sc.tsv
+
+done
+
+mkdir -p Domain
+# 从 36 个物种的本地数据库中，通过 SQL 查询精准地把那些“单拷贝 BUSCO 基因”对应的蛋白质序列提取出来
+cat Protein/species-f.tsv |
+    tsv-select -f 2 |
+    rgr dedup stdin |
+while read SPECIES; do
+    if [[ ! -f Protein/"${SPECIES}"/seq.sqlite ]]; then
+        continue
+    fi
+
+    echo >&2 "${SPECIES}"
+
+    echo "
+        SELECT
+            seq.name,
+            asm.name,
+            rep.f3
+        FROM asm_seq
+        JOIN rep_seq ON asm_seq.seq_id = rep_seq.seq_id
+        JOIN seq ON asm_seq.seq_id = seq.id
+        JOIN rep ON rep_seq.rep_id = rep.id
+        JOIN asm ON asm_seq.asm_id = asm.id
+        WHERE 1=1
+            AND rep.f3 IS NOT NULL
+        ORDER BY
+            asm.name,
+            rep.f3
+        " |
+        sqlite3 -tabs Protein/${SPECIES}/seq.sqlite \
+        > Protein/${SPECIES}/seq_asm_f3.tsv
+
+    hnsm some Protein/"${SPECIES}"/pro.fa.gz <(
+            tsv-select -f 1 Protein/"${SPECIES}"/seq_asm_f3.tsv |
+                rgr dedup stdin
+        )
+done |
+    hnsm dedup stdin |
+    hnsm gz stdin -o Domain/busco.fa
+
+fd --full-path "Protein/.+/seq_asm_f3.tsv" -X cat \
+    > Domain/seq_asm_f3.tsv
+
+# 对每一个 BUSCO Marker，提取对应的蛋白序列，放在一个文件夹中
+cat Protein/marker.lst |
+    grep -v -Fw -f Protein/marker.omit.lst |
+    parallel --no-run-if-empty --linebuffer -k -j 4 '
+        echo >&2 "==> marker [{}]"
+
+        mkdir -p Domain/{}
+
+        hnsm some Domain/busco.fa.gz <(
+            cat Domain/seq_asm_f3.tsv |
+                tsv-filter --str-eq "3:{}" |
+                tsv-select -f 1 |
+                rgr dedup stdin
+            ) \
+            > Domain/{}/{}.pro.fa
+    '
+
+# 利用 mafft 对每一个 BUSCO Marker 进行序列比对，对蛋白质序列进行“对齐”
+cat Protein/marker.lst |
+    grep -v -Fw -f Protein/marker.omit.lst |
+    parallel --no-run-if-empty --linebuffer -k -j 4 '
+        echo >&2 "==> marker [{}]"
+        if [ ! -s Domain/{}/{}.pro.fa ]; then
+            exit
+        fi
+        if [ -s Domain/{}/{}.aln.fa ]; then
+            exit
+        fi
+        mafft --auto Domain/{}/{}.pro.fa > Domain/{}/{}.aln.fa
+    '
+
+# 将比对文件中的蛋白名改为菌株名
+cat Protein/marker.lst |
+    grep -v -Fw -f Protein/marker.omit.lst |
+while read marker; do
+    echo >&2 "==> marker [${marker}]"
+    if [ ! -s Domain/${marker}/${marker}.pro.fa ]; then
+        continue
+    fi
+
+    if [ ! -s Domain/${marker}/${marker}.aln.fa ]; then
+        continue
+    fi
+
+    cat Domain/seq_asm_f3.tsv |
+        tsv-filter --str-eq "3:${marker}" |
+        tsv-select -f 1-2 |
+        hnsm replace -s Domain/${marker}/${marker}.aln.fa stdin \
+        > Domain/${marker}/${marker}.replace.fa
+done
+
+# 将比对结果合并进一个文件
+cat Protein/marker.lst |
+    grep -v -Fw -f Protein/marker.omit.lst |
+while read marker; do
+    if [ ! -s Domain/${marker}/${marker}.pro.fa ]; then
+        continue
+    fi
+    if [ ! -s Domain/${marker}/${marker}.aln.fa ]; then
+        continue
+    fi
+
+    cat Domain/${marker}/${marker}.replace.fa
+
+    echo
+done \
+    > Domain/busco.aln.fas
+
+# 将基因片段的集合按菌株名串联起来
+cat Domain/seq_asm_f3.tsv |
+    cut -f 2 |
+    rgr dedup stdin |
+    sort |
+    fasops concat Domain/busco.aln.fas stdin -o Domain/busco.aln.fa
+
+# 修剪
+trimal -in Domain/busco.aln.fa -out Domain/busco.trim.fa -automated1
+
+# 建树
+FastTree Domain/busco.trim.fa > Domain/busco.trim.newick
+pgr nwk reroot  Domain/busco.trim.newick -n Schizosaccharomyces_pombe > busco.reroot.newick
+
+# 对代表菌株进行 blastp 和 hmmsearch
+cd ..
+mkdir -p blastp_hmmsearch
+cd blastp_hmmsearch
+
+for faa_file in ../species_tree/ASSEMBLY/*/*_protein.faa; do
+    strain=$(basename "$faa_file" _protein.faa)
+    echo "正在处理菌株: $strain"
+
+    strain_tmp="${strain}_tmp"
+    mkdir -p "$strain_tmp"
+    makeblastdb -in "$faa_file" -dbtype prot -out "${strain_tmp}/${strain}_db"
+
+    blastp -query query_seq.fa \
+           -db "${strain_tmp}/${strain}_db" \
+           -outfmt "6 qseqid sseqid pident qcovs evalue" \
+           -num_threads 4 | \
+    awk '$5 <= 1e-10 {print $2}' | \
+    sort -u > "${strain_tmp}/r1_ids.txt"
+    
+    if [ ! -s "${strain_tmp}/r1_ids.txt" ]; then
+        continue
+    fi
+
+    hnsm some "$faa_file" "${strain_tmp}/r1_ids.txt" -o "${strain_tmp}/r1_seqs.fa"
+
+    blastp -query "${strain_tmp}/r1_seqs.fa" \
+           -db "${strain_tmp}/${strain}_db" \
+           -outfmt "6 qseqid sseqid pident qcovs evalue" \
+           -num_threads 4 | \
+    awk '$5 <= 1e-10 {print $2}' | \
+    sort -u > "${strain_tmp}/r2_ids.txt"
+    
+    if [ ! -s "${strain_tmp}/r2_ids.txt" ]; then
+        continue
+    fi
+    
+    hnsm some "$faa_file" "${strain_tmp}/r2_ids.txt" -o "${strain_tmp}/r2_seqs.fa"
+    
+    blastp -query "${strain_tmp}/r2_seqs.fa" \
+           -db "${strain_tmp}/${strain}_db" \
+           -outfmt "6 qseqid sseqid pident qcovs evalue" \
+           -num_threads 4 | \
+    awk '$5 <= 1e-10 {print $2}' | \
+    sort -u > "${strain_tmp}/r3_ids.txt"
+    
+    if [ ! -s "${strain_tmp}/r3_ids.txt" ]; then
+        continue
+    fi
+
+    hnsm some "$faa_file" "${strain_tmp}/r3_ids.txt" -o "${strain_tmp}/r3_seqs.fa"
+    
+    hmmsearch --tblout "${strain_tmp}/hmm_hits.txt" Sugar_tr.hmm "${strain_tmp}/r3_seqs.fa"
+    grep -v '^#' "${strain_tmp}/hmm_hits.txt" | awk '$5 < 1e-22 {print $1}' > "${strain_tmp}/hmm_ids.txt"
+    
+    if [ -s "${strain_tmp}/hmm_ids.txt" ]; then
+        hnsm some "$faa_file" "${strain_tmp}/hmm_ids.txt" -o "${strain_tmp}/${strain}_hmm_seqs.fa"
+    fi
+done
+
+wc -l *_tmp/hmm_ids.txt
+# 31 AFD_tmp/hmm_ids.txt
+# 30 ANN.HP2_tmp/hmm_ids.txt
+# 27 APQ_tmp/hmm_ids.txt
+# 30 AVH_tmp/hmm_ids.txt
+# 26 AVN_tmp/hmm_ids.txt
+# 33 BGN_3a_tmp/hmm_ids.txt
+# 34 CGC_tmp/hmm_ids.txt
+# 30 CLV.HP2_tmp/hmm_ids.txt
+# 22 CPI.HP1_tmp/hmm_ids.txt
+# 34 S288C_tmp/hmm_ids.txt
+# 35 SACE_YAB_tmp/hmm_ids.txt
+# 31 SACE_YCU_tmp/hmm_ids.txt
+
+# 提取所有蛋白序列
+mkdir -p tree
+cat *_tmp/*_hmm_seqs.fa > tree/all_hmm_seqs.fa
+
+# 建树
+cd tree
+mafft --auto all_hmm_seqs.fa > all_hmm_seqs_aligned.fasta
+sed '/^[^>]/s/[Jj]/X/g' all_hmm_seqs_aligned.fasta > all_hmm_seqs_aligned_clean.fasta
+trimal -in all_hmm_seqs_aligned_clean.fasta -out all_hmm_seqs_trimmed.fasta -automated1
+awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=substr($1,2); if(id in map) $1=$1"_"map[id]} {print}' SGD_Mapping.tsv all_hmm_seqs_trimmed.fasta > all_hmm_seqs_trimmed_mapped.fasta
+iqtree3 -s all_hmm_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
+
+# 映射
+perl -ne 'if (/^>(\S+).*?\[([^\]]+)\]/) { print "$1\t$2\n"; }' all_hmm_seqs.fa > id_species_map.tsv
+perl -ne 'if (/^>(\S+)/) { my $id = $1; my $sp; if (/\[([^\]]+)\]/) { $sp = $1; } elsif ($id =~ /^(.*)_[^_]+$/) { $sp = $1; } else { $sp = $id; } print "$id\t$sp\n" if $sp; }' all_hmm_seqs.fa >> id_species_map.tsv
+python3 mapping.py
+
 ```
