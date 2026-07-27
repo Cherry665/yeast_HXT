@@ -775,5 +775,4 @@ iqtree3 -s all_hmm_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
 perl -ne 'if (/^>(\S+).*?\[([^\]]+)\]/) { print "$1\t$2\n"; }' all_hmm_seqs.fa > id_species_map.tsv
 perl -ne 'if (/^>(\S+)/) { my $id = $1; my $sp; if (/\[([^\]]+)\]/) { $sp = $1; } elsif ($id =~ /^(.*)_[^_]+$/) { $sp = $1; } else { $sp = $id; } print "$id\t$sp\n" if $sp; }' all_hmm_seqs.fa >> id_species_map.tsv
 python3 mapping.py
-
 ```
