@@ -414,13 +414,22 @@ wc -l *_tmp/hmm_ids.txt
 # 27 APQ_tmp/hmm_ids.txt
 # 30 AVH_tmp/hmm_ids.txt
 # 26 AVN_tmp/hmm_ids.txt
+# 31 BAK_tmp/hmm_ids.txt
+# 33 BAL_tmp/hmm_ids.txt
+# 32 BFP_tmp/hmm_ids.txt
 # 33 BGN_3a_tmp/hmm_ids.txt
+# 30 BHV_tmp/hmm_ids.txt
+# 27 BQC_tmp/hmm_ids.txt
+# 27 CBE.HP1_tmp/hmm_ids.txt
+# 31 CCF_tmp/hmm_ids.txt
 # 34 CGC_tmp/hmm_ids.txt
+# 32 CKH.HP1_tmp/hmm_ids.txt
 # 30 CLV.HP2_tmp/hmm_ids.txt
 # 22 CPI.HP1_tmp/hmm_ids.txt
 # 34 S288C_tmp/hmm_ids.txt
 # 35 SACE_YAB_tmp/hmm_ids.txt
 # 31 SACE_YCU_tmp/hmm_ids.txt
+# 606 total
 
 # 提取所有蛋白序列
 mkdir -p tree
@@ -775,4 +784,77 @@ iqtree3 -s all_hmm_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
 perl -ne 'if (/^>(\S+).*?\[([^\]]+)\]/) { print "$1\t$2\n"; }' all_hmm_seqs.fa > id_species_map.tsv
 perl -ne 'if (/^>(\S+)/) { my $id = $1; my $sp; if (/\[([^\]]+)\]/) { $sp = $1; } elsif ($id =~ /^(.*)_[^_]+$/) { $sp = $1; } else { $sp = $id; } print "$id\t$sp\n" if $sp; }' all_hmm_seqs.fa >> id_species_map.tsv
 python3 mapping.py
+```
+
+## 泛基因组饱和度
+```bash
+cd ~/yeast_HXT/HXT_family/rep_strains
+mkdir -p pan_genome_saturation
+cd pan_genome_saturation
+
+# 过滤截断序列与假阳性
+faops size pan_genome_seqs.fa | cut -f 1,2 > size.tsv
+awk '$2 >= 450 && $2 <= 900 {print $1}' size.tsv > filtered_names.txt
+hnsm some pan_genome_seqs.fa filtered_names.txt -o pan_genome_filter_seqs.fa
+# 317
+
+# 根据相似度和覆盖度进行聚类，相似度 0.9、覆盖度 0.8
+mmseqs easy-cluster pan_genome_filter_seqs.fa fam88 tmp --threads 4 --remove-tmp-files -v 0 --min-seq-id 0.8 -c 0.8
+rm fam88_rep_seq.fasta
+rm fam88_all_seqs.fasta
+rm -fr tmp
+
+# 构建存在/缺失矩阵
+python3 scripts/matrix.py
+
+# 随机抽样、饱和度计算与绘图
+python3 scripts/pan_genome_saturation.py
+
+# Heap 定律
+python3 scripts/heaps_law.py
+```
+
+## 拷贝数鉴定
+```bash
+cd ~/yeast_HXT/HXT_family
+mkdir -p copy_num
+cd copy_num
+
+# 目标序列
+cp ../pan_genome_saturation/pan_genome_filter_seqs.fa .
+
+# 获取基因组中的重复区域
+for f in genomes/*.fna; do
+    basename "$f" ".fna"
+done > genome.lst
+
+parallel -j 24 '
+    mkdir -p repeat/{}
+    bash scripts/pgr-repeat.sh genomes/{}.fna repeat/{}
+    perl scripts/duplicate_merge.pl -i repeat/{}/duplicated_regions.rg -o repeat/{}/duplicated_regions_merge.rg
+    pgr fa range genomes/{}.fna -r repeat/{}/duplicated_regions_merge.rg -o repeat/{}/duplicated_regions.fa
+' :::: genome.lst
+
+# 基于 pgr 的 tblastn
+parallel -j 12 '
+    mkdir -p db/{}
+    makeblastdb \
+        -in repeat/{}/duplicated_regions.fa \
+        -dbtype nucl \
+        -out db/{}/{}
+' :::: genome.lst
+
+parallel -j 24 '
+    out_file="repeat/{}/{}.tsv"
+
+    tblastn \
+        -query pan_genome_filter_seqs.fa \
+        -db db/{}/{} \
+        -evalue 1e-5 \
+        -outfmt "6 qseqid qstart qend qlen sstrand sseqid slen sstart send bitscore pident evalue qcovs" \
+    | sed "s/plus/+/g;s/minus/-/g" \
+    > "$out_file"
+    
+    [ ! -s "$out_file" ] && rm "$out_file"
+' :::: genome.lst 
 ```
