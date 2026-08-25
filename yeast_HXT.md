@@ -798,8 +798,8 @@ awk '$2 >= 450 && $2 <= 900 {print $1}' size.tsv > filtered_names.txt
 hnsm some pan_genome_seqs.fa filtered_names.txt -o pan_genome_filter_seqs.fa
 # 317
 
-# 根据相似度和覆盖度进行聚类，相似度 0.9、覆盖度 0.8
-mmseqs easy-cluster pan_genome_filter_seqs.fa fam88 tmp --threads 4 --remove-tmp-files -v 0 --min-seq-id 0.8 -c 0.8
+# 根据相似度和覆盖度进行聚类，相似度 0.8、覆盖度 0.8
+mmseqs easy-cluster pan_genome_filter_seqs.fa fam88 tmp --threads 8 --remove-tmp-files -v 0 --min-seq-id 0.8 -c 0.8
 rm fam88_rep_seq.fasta
 rm fam88_all_seqs.fasta
 rm -fr tmp
@@ -814,7 +814,25 @@ python3 scripts/pan_genome_saturation.py
 python3 scripts/heaps_law.py
 ```
 
-## 拷贝数鉴定
+## 泛基因组饱和度(全)
+```bash
+cat ./*.faa > 20_seqs.faa 
+mmseqs easy-cluster 20_seqs.faa fam88 tmp --threads 8 --remove-tmp-files -v 0 --min-seq-id 0.8 -c 0.8
+rm fam88_rep_seq.fasta
+rm fam88_all_seqs.fasta
+rm -fr tmp
+
+# 构建存在/缺失矩阵
+python3 scripts/matrix.py
+
+# 随机抽样、饱和度计算与绘图
+python3 scripts/pan_genome_saturation.py
+
+# Heap 定律
+python3 scripts/heaps_law.py
+```
+
+## 拷贝数鉴定（无重叠）
 ```bash
 cd ~/yeast_HXT/HXT_family
 mkdir -p copy_num
@@ -856,5 +874,262 @@ parallel -j 24 '
     > "$out_file"
     
     [ ! -s "$out_file" ] && rm "$out_file"
-' :::: genome.lst 
+' :::: genome.lst
+
+# 坐标提升
+parallel -j 24 --linebuffer --bar '
+    python scripts/lift_coords.py repeat/{}/{}.tsv repeat/{}/{}_lift.tsv
+' :::: genome.lst
+
+# 合并
+parallel -j 24 --linebuffer --bar '
+    python scripts/hit_merge.py -i repeat/{}/{}_lift.tsv -o repeat/{}/{}_merge.tsv
+' :::: genome.lst
+
+# 过滤
+# 筛选基因组物理位置上 Bitscore 分数最高且互不重叠的最佳比对记录
+parallel -j 24 --linebuffer --bar '
+    cat repeat/{}/{}_merge.tsv |
+        tsv-filter --le 13:1.0e-20 --ge 12:90 --ge 14:90 |
+        python3 scripts/best_hit_80%.py - > repeat/{}/{}_best_hit.tsv
+' :::: genome.lst
+
+cat genome.lst | xargs -I {} mkdir -p copy_num/{}
+
+# 统计所有基因的总拷贝数
+parallel -j 24 --linebuffer --bar "
+    cat repeat/{}/{}_best_hit.tsv | 
+        cut -f 1 | sort | uniq -c |
+        sort -k2,2n |
+        sed -E 's/^ *([0-9]+) +/\1\t/' \
+        > copy_num/{}/{}_copy_num.tsv
+" :::: genome.lst
+
+# 单拷贝
+parallel -j 24 --linebuffer --bar "
+    awk -F'\t' '\$1 == 1' copy_num/{}/{}_copy_num.tsv > copy_num/{}/{}_copy_1.tsv
+" :::: genome.lst
+
+# 多拷贝
+parallel -j 24 --linebuffer --bar "
+    awk -F'\t' '\$1 >= 2' copy_num/{}/{}_copy_num.tsv > copy_num/{}/{}_copies.tsv
+" :::: genome.lst
+
+```
+
+## 拷贝数鉴定（cluster）
+```bash
+cd ~/yeast_HXT/HXT_family
+mkdir -p copy_num
+cd copy_num
+
+# 目标序列
+cp ../pan_genome_saturation/pan_genome_filter_seqs.fa .
+
+# 获取基因组中的重复区域
+for f in genomes/*.fna; do
+    basename "$f" ".fna"
+done > genome.lst
+
+parallel -j 24 '
+    mkdir -p repeat/{}
+    bash scripts/pgr-repeat.sh genomes/{}.fna repeat/{}
+    perl scripts/duplicate_merge.pl -i repeat/{}/duplicated_regions.rg -o repeat/{}/duplicated_regions_merge.rg
+    pgr fa range genomes/{}.fna -r repeat/{}/duplicated_regions_merge.rg -o repeat/{}/duplicated_regions.fa
+' :::: genome.lst
+
+# 基于 pgr 的 tblastn
+parallel -j 12 '
+    mkdir -p db/{}
+    makeblastdb \
+        -in repeat/{}/duplicated_regions.fa \
+        -dbtype nucl \
+        -out db/{}/{}
+' :::: genome.lst
+
+# 选择并提取每一个 cluster 的代表序列
+python3 rep_seq.py
+awk 'NR>1 {print $2}' rep_seqs.tsv > rep_seqs.txt
+hnsm some pan_genome_filter_seqs.fa rep_seqs.txt -o rep_seqs.fa
+
+parallel -j 24 '
+    out_file="repeat/{}/{}.tsv"
+
+    tblastn \
+        -query rep_seqs.fa \
+        -db db/{}/{} \
+        -evalue 1e-5 \
+        -outfmt "6 qseqid qstart qend qlen sstrand sseqid slen sstart send bitscore pident evalue qcovs" \
+    | sed "s/plus/+/g;s/minus/-/g" \
+    > "$out_file"
+    
+    [ ! -s "$out_file" ] && rm "$out_file"
+' :::: genome.lst
+
+# 坐标提升
+parallel -j 24 --linebuffer --bar '
+    python scripts/lift_coords.py repeat/{}/{}.tsv repeat/{}/{}_lift.tsv
+' :::: genome.lst
+
+# 合并
+parallel -j 24 --linebuffer --bar '
+    python scripts/hit_merge.py -i repeat/{}/{}_lift.tsv -o repeat/{}/{}_merge.tsv
+' :::: genome.lst
+
+# 过滤
+parallel -j 24 --linebuffer --bar '
+    cat repeat/{}/{}_merge.tsv |
+        tsv-filter --le 13:1.0e-20 --ge 12:90  --ge 14:90 |
+        sort -k1,1 -k6,6 -k7,7n |
+        uniq > repeat/{}/{}_filter.tsv
+' :::: genome.lst
+
+cat genome.lst | xargs -I {} mkdir -p copy_num/{}
+
+# 统计所有基因的总拷贝数
+parallel -j 24 --linebuffer --bar "
+    cat repeat/{}/{}_filter.tsv | 
+        cut -f 1 | sort | uniq -c |
+        sort -k2,2n |
+        sed -E 's/^ *([0-9]+) +/\1\t/' \
+        > copy_num/{}/{}_copy_num.tsv
+" :::: genome.lst
+
+# 单拷贝
+parallel -j 24 --linebuffer --bar "
+    awk -F'\t' '\$1 == 1' copy_num/{}/{}_copy_num.tsv > copy_num/{}/{}_copy_1.tsv
+" :::: genome.lst
+
+# 多拷贝
+parallel -j 24 --linebuffer --bar "
+    awk -F'\t' '\$1 >= 2' copy_num/{}/{}_copy_num.tsv > copy_num/{}/{}_copies.tsv
+" :::: genome.lst
+```
+
+## 拷贝数鉴定（分步）
+```bash
+# 构建 S288C 参考数据库
+makeblastdb -in S288C_HXT.fa -dbtype prot -out db/S288C_HXT_db
+
+blastp -query 11_strains_HXT.fa \
+       -db db/S288C_HXT_db \
+       -evalue 1e-10 \
+       -outfmt "6 qseqid sseqid pident length qcovs evalue bitscore" \
+       -num_threads 8 \
+       -out clade_to_S288C_mapping.tsv
+
+# 提取最佳映射，并寻找新序列
+python3 scripts/build_annotation_dict.py
+
+# 形成矩阵
+python3 scripts/matrix.py
+
+for f in genomes/*.fna; do
+    basename "$f" ".fna"
+done > genome.lst
+
+# 获取基因组中的重复区域并分类
+parallel -j 24 '
+    mkdir -p repeat/{}
+    bash scripts/pgr-repeat.sh genomes/{}.fna repeat/{}
+    perl scripts/duplicate_merge.pl -i repeat/{}/duplicated_regions.rg -o repeat/{}/duplicated_regions_merge.rg
+    pgr fa range genomes/{}.fna -r repeat/{}/duplicated_regions_merge.rg -o repeat/{}/duplicated_regions.fa
+' :::: genome.lst
+
+awk -F'\t' 'NR>1 {print $1, $2}' strain_info.txt | while read -r strain clade; do
+    [ -z "$strain" ] || [ -z "$clade" ] && continue
+    
+    src_dir="repeat/${strain}"
+    dst_dir="repeat/${clade}"
+    
+    if [ -d "$src_dir" ]; then
+        mkdir -p "$dst_dir"
+        mv "$src_dir" "$dst_dir/"
+    fi
+done
+
+# 建库与 tblastn
+mkdir -p lists
+awk -F'\t' 'NR>1 {print $1 > ("lists/"$2".lst")}' strain_info.txt
+
+for list_file in lists/*.lst; do
+    # 提取 Clade 名称
+    clade=$(basename "$list_file" .lst)
+    query_file="queries/${clade}.fa"
+
+    # 检查当前 Clade 的查询序列文件是否存在
+    if [ ! -f "$query_file" ]; then
+        echo "未找到 $clade 的查询序列文件 ($query_file)"
+        continue
+    fi
+
+    echo "正在处理 Clade: $clade"
+
+    parallel -j 12 '
+        mkdir -p db/'"$clade"'/{}/
+        makeblastdb \
+            -in repeat/'"$clade"'/{}/duplicated_regions.fa \
+            -dbtype nucl \
+            -out db/'"$clade"'/{}/{}
+    ' :::: "$list_file"
+
+    parallel -j 24 '
+        out_file="repeat/'"$clade"'/{}/{}.tsv"
+
+        tblastn \
+            -query "'"$query_file"'" \
+            -db "db/'"$clade"'/{}/{}" \
+            -evalue 1e-5 \
+            -outfmt "6 qseqid qstart qend qlen sstrand sseqid slen sstart send bitscore pident evalue qcovs" \
+        | sed "s/plus/+/g;s/minus/-/g" \
+        > "$out_file"
+
+        [ ! -s "$out_file" ] && rm -f "$out_file"
+    ' :::: "$list_file"
+done
+
+# 坐标提升
+for list_file in lists/*.lst; do
+    clade=$(basename "$list_file" .lst)
+
+    parallel -j 24 --linebuffer --bar '
+        python scripts/lift_coords.py "repeat/'"$clade"'/{}/{}.tsv" "repeat/'"$clade"'/{}/{}_lift.tsv"
+    ' :::: "$list_file"
+done
+
+# 合并
+for list_file in lists/*.lst; do
+    clade=$(basename "$list_file" .lst)
+
+    parallel -j 24 --linebuffer --bar '
+        python scripts/hit_merge.py -i "repeat/'"$clade"'/{}/{}_lift.tsv" -o "repeat/'"$clade"'/{}/{}_merge.tsv"
+    ' :::: "$list_file"
+done
+
+# 过滤
+# 筛选基因组物理位置上 Bitscore 分数最高且互不重叠（较短区间重叠率 ≥ 80%）的最佳比对记录
+for list_file in lists/*.lst; do
+    clade=$(basename "$list_file" .lst)
+
+    parallel -j 24 --linebuffer --bar '
+    cat "repeat/'"$clade"'/{}/{}_merge.tsv" |
+        tsv-filter --le 13:1.0e-20 --ge 12:90  --ge 14:90 |
+        python3 scripts/best_hit_80%.py - > "repeat/'"$clade"'/{}/{}_best_hit.tsv"
+    ' :::: "$list_file"
+done
+
+# 统计拷贝数
+mkdir -p copy_num
+
+for list_file in lists/*.lst; do
+    clade=$(basename "$list_file" .lst)
+
+    mkdir -p "copy_num/$clade"
+    parallel -j 24 --linebuffer --bar '
+            cut -f 1 "repeat/'"$clade"'/{}/{}_best_hit.tsv" | sort | uniq -c | awk -v OFS="\t" '\''{print $2, $1}'\'' > "copy_num/'"$clade"'/{}_copy_num.tsv"
+    ' :::: "$list_file"
+done
+
+# 映射回 S288C
+python3 scripts/map_to_S288C.py
 ```
