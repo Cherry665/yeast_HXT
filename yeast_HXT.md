@@ -1024,10 +1024,6 @@ python3 scripts/build_annotation_dict.py
 # 形成矩阵
 python3 scripts/matrix.py
 
-for f in genomes/*.fna; do
-    basename "$f" ".fna"
-done > genome.lst
-
 # 获取基因组中的重复区域并分类
 parallel -j 24 '
     mkdir -p repeat/{}
@@ -1113,10 +1109,20 @@ for list_file in lists/*.lst; do
 
     parallel -j 24 --linebuffer --bar '
     cat "repeat/'"$clade"'/{}/{}_merge.tsv" |
-        tsv-filter --le 13:1.0e-20 --ge 12:90  --ge 14:90 |
+        tsv-filter --le 13:1.0e-20 --ge 12:80  --ge 14:70 |
         python3 scripts/best_hit_80%.py - > "repeat/'"$clade"'/{}/{}_best_hit.tsv"
     ' :::: "$list_file"
 done
+
+# for list_file in lists/*.lst; do
+#     clade=$(basename "$list_file" .lst)
+# 
+#     parallel -j 24 --linebuffer --bar '
+#     cat "repeat/'"$clade"'/{}/{}_merge.tsv" |
+#         sort -k1,1 -k6,6 -k7,7n |
+#         uniq > "repeat/'"$clade"'/{}/{}_filter.tsv"
+#     ' :::: "$list_file"
+# done
 
 # 统计拷贝数
 mkdir -p copy_num
@@ -1132,4 +1138,85 @@ done
 
 # 映射回 S288C
 python3 scripts/map_to_S288C.py
+
+# 新序列比对
+for list_file in lists/*.lst; do
+    # 提取 Clade 名称
+    clade=$(basename "$list_file" .lst)
+
+    echo "正在处理 Clade: $clade"
+
+    parallel -j 24 '
+        out_file="repeat1/'"$clade"'/{}/{}.tsv"
+
+        tblastn \
+            -query queries/new.fa \
+            -db "db/'"$clade"'/{}/{}" \
+            -evalue 1e-5 \
+            -outfmt "6 qseqid qstart qend qlen sstrand sseqid slen sstart send bitscore pident evalue qcovs" \
+        | sed "s/plus/+/g;s/minus/-/g" \
+        > "$out_file"
+
+        [ ! -s "$out_file" ] && rm -f "$out_file"
+    ' :::: "$list_file"
+done
+
+# 坐标提升
+for list_file in lists/*.lst; do
+    clade=$(basename "$list_file" .lst)
+
+    parallel -j 24 --linebuffer --bar '
+        python scripts/lift_coords.py "repeat1/'"$clade"'/{}/{}.tsv" "repeat1/'"$clade"'/{}/{}_lift.tsv"
+    ' :::: "$list_file"
+done
+
+# 合并
+for list_file in lists/*.lst; do
+    clade=$(basename "$list_file" .lst)
+
+    parallel -j 24 --linebuffer --bar '
+        python scripts/hit_merge.py -i "repeat1/'"$clade"'/{}/{}_lift.tsv" -o "repeat1/'"$clade"'/{}/{}_merge.tsv"
+    ' :::: "$list_file"
+done
+
+# 过滤
+# 筛选基因组物理位置上 Bitscore 分数最高且互不重叠（较短区间重叠率 ≥ 80%）的最佳比对记录
+for list_file in lists/*.lst; do
+   clade=$(basename "$list_file" .lst)
+
+    parallel -j 24 --linebuffer --bar '
+    cat "repeat1/'"$clade"'/{}/{}_merge.tsv" |
+        tsv-filter --le 13:1.0e-20 --ge 12:80  --ge 14:70 |
+        python3 scripts/best_hit_80%.py - > "repeat1/'"$clade"'/{}/{}_best_hit.tsv"
+    ' :::: "$list_file"
+done
+
+# for list_file in lists/*.lst; do
+#     clade=$(basename "$list_file" .lst)
+# 
+#     parallel -j 24 --linebuffer --bar '
+#     cat "repeat1/'"$clade"'/{}/{}_merge.tsv" |
+#         tsv-filter --le 13:1.0e-20 --ge 12:80  --ge 14:70 |
+#         sort -k1,1 -k6,6 -k7,7n |
+#         uniq > "repeat1/'"$clade"'/{}/{}_filter.tsv"
+#     ' :::: "$list_file"
+# done
+
+# 统计拷贝数
+mkdir -p copy_num
+
+for list_file in lists/*.lst; do
+    clade=$(basename "$list_file" .lst)
+
+    mkdir -p "copy_num1/$clade"
+    parallel -j 24 --linebuffer --bar '
+            cut -f 1 "repeat1/'"$clade"'/{}/{}_best_hit.tsv" | sort | uniq -c | awk -v OFS="\t" '\''{print $2, $1}'\'' > "copy_num1/'"$clade"'/{}_copy_num.tsv"
+    ' :::: "$list_file"
+done
+
+# 映射回 S288C
+python3 scripts/map_to_S288C.py
+
+# 绘制热图
+Rscript heatmap.R
 ```
