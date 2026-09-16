@@ -442,6 +442,30 @@ trimal -in all_hmm_seqs_aligned.fasta -out all_hmm_seqs_trimmed.fasta -automated
 awk -F'\t' 'NR==FNR {sub(/\r$/,"",$3); if($3!="NA") map[$1]=$3; next} /^>/ {id=substr($1,2); if(id in map) $1=$1"_"map[id]} {print}' SGD_Mapping.tsv all_hmm_seqs_trimmed.fasta > all_hmm_seqs_trimmed_mapped.fasta
 iqtree3 -s all_hmm_seqs_trimmed_mapped.fasta -m MFP -bb 1000 -nt AUTO -st AA
 
+
+# 和其他酵母（过滤质量不好的基因组）
+# 对 contig 数量进行判断（10 个及以上连续的 N）
+python3 contig.py > contig_count.tsv
+
+# 去除 contig 数量 80 以上的，并且只保留染色体级别的菌株(contig_count_filter.tsv)
+# 计算 N50
+echo -e "File\tN50\tSum\tAverage\tCount" > genomes/genome_n50_summary.tsv
+find ./genomes -type f -name "*.fna" | sort | while read -r file; do
+    species=$(basename $(dirname "$file"))
+    stats=$(pgr fa n50 -S -A -C -H "$file" | xargs | tr ' ' '\t')
+    echo -e "${species}\t${stats}" >> genomes/genome_n50_summary.tsv
+done
+
+# 保留 N50 大于 1.0 Mb 的菌株
+awk -F'\t' 'NR==1 || ($2 > 1000000)' genomes/genome_n50_summary.tsv > genomes/genome_n50_gt1Mb.tsv
+
+# 对 contig_count_filter.tsv 和 genome_n50_gt1Mb.tsv 取交集
+comm -12 \
+  <(awk -F'|' '!/^Species/ && !/^-/ {gsub(/^[ \t]+|[ \t]+$/, "", $1); if($1!="") print $1}' genomes/contig_count_filter.tsv | sort -u) \
+  <(awk -F'\t' 'NR>1 && $1!="" {print $1}' genomes/genome_n50_gt1Mb.tsv | sort -u) > species_filter.list
+
+
+
 # 和其他酵母
 mkdir -p others/species_tree
 cd others/species_tree
@@ -490,7 +514,7 @@ for dir in ./ASSEMBLY/*/; do
     echo -e "${folder_name}\tlocal\t-\t${folder_name}\tChromosome" >> yeast.assembly.tsv
 done
 
-nwr template ./summary/Trichoderma.assembly.tsv \
+nwr template ./summary/yeast.assembly.tsv \
     --pro
 bash Protein/collect.sh
 bash Protein/cluster.sh
@@ -817,7 +841,13 @@ python3 scripts/heaps_law.py
 ## 泛基因组饱和度(全)
 ```bash
 cat ./*.faa > 20_seqs.faa 
+
 mmseqs easy-cluster 20_seqs.faa fam88 tmp --threads 8 --remove-tmp-files -v 0 --min-seq-id 0.8 -c 0.8
+
+# 过滤
+hnsm filter -a 100 20_seqs.faa > 20_seqs_filter_100aa.faa
+mmseqs easy-cluster 20_seqs_filter_100aa.faa fam88_filter tmp --threads 8 --remove-tmp-files -v 0 --min-seq-id 0.8 -c 0.8
+
 rm fam88_rep_seq.fasta
 rm fam88_all_seqs.fasta
 rm -fr tmp
@@ -1139,84 +1169,372 @@ done
 # 映射回 S288C
 python3 scripts/map_to_S288C.py
 
-# 新序列比对
-for list_file in lists/*.lst; do
-    # 提取 Clade 名称
-    clade=$(basename "$list_file" .lst)
-
-    echo "正在处理 Clade: $clade"
-
-    parallel -j 24 '
-        out_file="repeat1/'"$clade"'/{}/{}.tsv"
-
-        tblastn \
-            -query queries/new.fa \
-            -db "db/'"$clade"'/{}/{}" \
-            -evalue 1e-5 \
-            -outfmt "6 qseqid qstart qend qlen sstrand sseqid slen sstart send bitscore pident evalue qcovs" \
-        | sed "s/plus/+/g;s/minus/-/g" \
-        > "$out_file"
-
-        [ ! -s "$out_file" ] && rm -f "$out_file"
-    ' :::: "$list_file"
-done
-
-# 坐标提升
-for list_file in lists/*.lst; do
-    clade=$(basename "$list_file" .lst)
-
-    parallel -j 24 --linebuffer --bar '
-        python scripts/lift_coords.py "repeat1/'"$clade"'/{}/{}.tsv" "repeat1/'"$clade"'/{}/{}_lift.tsv"
-    ' :::: "$list_file"
-done
-
-# 合并
-for list_file in lists/*.lst; do
-    clade=$(basename "$list_file" .lst)
-
-    parallel -j 24 --linebuffer --bar '
-        python scripts/hit_merge.py -i "repeat1/'"$clade"'/{}/{}_lift.tsv" -o "repeat1/'"$clade"'/{}/{}_merge.tsv"
-    ' :::: "$list_file"
-done
-
-# 过滤
-# 筛选基因组物理位置上 Bitscore 分数最高且互不重叠（较短区间重叠率 ≥ 80%）的最佳比对记录
-for list_file in lists/*.lst; do
-   clade=$(basename "$list_file" .lst)
-
-    parallel -j 24 --linebuffer --bar '
-    cat "repeat1/'"$clade"'/{}/{}_merge.tsv" |
-        tsv-filter --le 13:1.0e-20 --ge 12:80  --ge 14:70 |
-        python3 scripts/best_hit_80%.py - > "repeat1/'"$clade"'/{}/{}_best_hit.tsv"
-    ' :::: "$list_file"
-done
-
-# for list_file in lists/*.lst; do
-#     clade=$(basename "$list_file" .lst)
-# 
-#     parallel -j 24 --linebuffer --bar '
-#     cat "repeat1/'"$clade"'/{}/{}_merge.tsv" |
-#         tsv-filter --le 13:1.0e-20 --ge 12:80  --ge 14:70 |
-#         sort -k1,1 -k6,6 -k7,7n |
-#         uniq > "repeat1/'"$clade"'/{}/{}_filter.tsv"
-#     ' :::: "$list_file"
-# done
-
-# 统计拷贝数
-mkdir -p copy_num
-
-for list_file in lists/*.lst; do
-    clade=$(basename "$list_file" .lst)
-
-    mkdir -p "copy_num1/$clade"
-    parallel -j 24 --linebuffer --bar '
-            cut -f 1 "repeat1/'"$clade"'/{}/{}_best_hit.tsv" | sort | uniq -c | awk -v OFS="\t" '\''{print $2, $1}'\'' > "copy_num1/'"$clade"'/{}_copy_num.tsv"
-    ' :::: "$list_file"
-done
-
-# 映射回 S288C
-python3 scripts/map_to_S288C.py
-
-# 绘制热图
+# 绘制拷贝数热图
 Rscript heatmap.R
+
+# 拷贝数热图（纵轴重排）
+Rscript heatmap_reorder.R
+```
+
+## 拷贝数图分析
+```bash
+# 评估 31 个基因的 copy number 分布是否与 clade 存在整体关联
+Rscript scripts/FFH_test.R
+
+# 检验上一步 p 值 < 0.05 的基因中某一个 CN 是否在某一个 Clade 中显著富集
+Rscript scripts/Fisher_exact_test.R
+
+# 确定每个 Gene × Clade 的优势 CN
+Rscript scripts/Dominant_CN.R
+
+# 绘图
+Rscript scripts/figure1_dominant_CN.R
+Rscript scripts/figure2_frequency_difference.R
+Rscript scripts/figure3_OR.R
+```
+
+## 基因拷贝数扩增分布广泛度
+```bash
+# 计算所有基因距离端粒的平均距离
+## 获取所有菌株所有基因的位置坐标信息
+python3 scripts/all_strain_gene_coordinates.py
+
+## 获取所有菌株的所有染色体长度
+python3 scripts/chromosome_lengths.py
+
+## 合并并计算距离端粒的距离
+python3 scripts/distance_to_telomere.py
+python3 scripts/mean_distance_to_telomere.py
+
+# 检验距离与拷贝数扩增分布广泛度（CN ≥ 2）之间的关联度
+Rscript scripts/distance_to_telomere_CNV_spearman.R
+
+
+
+# 计算所有基因周围重复序列的数量
+## RepeatMasker
+mkdir -p repeatmasker_859/logs
+conda activate repeatmasker
+
+parallel -j 4 '
+genome={}
+strain={/.}
+
+mkdir -p "repeatmasker_859/$strain"
+
+if [ -s "repeatmasker_859/$strain/${strain}.fna.out" ]; then
+    echo "skip $strain"
+else
+    echo "run $strain"
+
+    RepeatMasker \
+        -species "Saccharomyces cerevisiae" \
+        -uncurated \
+        -pa 4 \
+        -gff \
+        -dir "repeatmasker_859/$strain" \
+        "$genome" \
+        > repeatmasker_859/logs/${strain}.log 2>&1
+
+    if [ -s "repeatmasker_859/$strain/${strain}.fna.out" ]; then
+        echo "$strain done"
+    else
+        echo "$strain failed"
+    fi
+fi
+' ::: /home/cherry/yeast/genomes/*.fna
+
+# 生成左右各 10 kb flank
+python3 scripts/flanks_10kb.py
+
+# 将 RepeatMasker 结果与 flank 做 overlap
+# 坐标转换
+mkdir -p repeatmasker_bed
+for d in repeatmasker_859/*
+do
+    strain=$(basename "$d")
+    gff="$d/${strain}.fna.out.gff"
+
+    if [ -f "$gff" ]; then
+        awk -F'\t' 'BEGIN{OFS="\t"}
+        $0 !~ /^#/ {
+            print $1, \
+                  $4-1, \
+                  $5, \
+                  $2, \
+                  $3, \
+                  $4, \
+                  $5, \
+                  $6, \
+                  $7, \
+                  $8, \
+                  $9
+        }' \
+        "$gff" \
+        > "repeatmasker_bed/${strain}_repeatmasker.bed"
+    fi
+done
+
+# overlap
+mkdir -p repeat_coverage_10kb
+for bed in gene_flanks_10kb/*.bed
+do
+    strain=$(basename "$bed" .bed)
+    repeat="repeatmasker_bed/${strain}_repeatmasker.bed"
+
+    if [ -f "$repeat" ]; then
+        echo -e "chrom\tflank_start\tflank_end\tgene_copy_side\trepeat_feature_count\trepeat_covered_bp\tflank_length\trepeat_fraction" > "repeat_coverage_10kb/${strain}.tsv"
+        bedtools coverage \
+            -a "$bed" \
+            -b "$repeat" \
+        >> "repeat_coverage_10kb/${strain}.tsv"
+    fi
+
+    if [ -f "$repeat" ]; then
+        echo -e "flank_chrom\tflank_start\tflank_end\tgene_copy_side\trepeat_chrom\trepeat_start\trepeat_end\tGFF_source\tGFF_type\tGFF_start\tGFF_end\tscore\tstrand\tphase\tattributes\toverlap_bp" > "repeat_coverage_10kb/${strain}_detail.tsv"
+        bedtools intersect \
+            -a "$bed" \
+            -b "$repeat" \
+            -wao \
+        >> "repeat_coverage_10kb/${strain}_detail.tsv"
+    fi
+done
+
+# 统计所有基因前后 10 kb 序列中，所有类型重复序列的覆盖比例
+python3 scripts/repeat_fraction_collect.py
+python3 scripts/repeat_fraction_mean.py
+
+# 统计所有基因前后 10 kb 序列中，不同类型重复序列的覆盖比例
+python3 scripts/repeat_fraction_class_mean.py
+
+# 检验覆盖比例与拷贝数扩增分布广泛度（CN ≥ 2）之间的关联度
+Rscript repeat_CNV_spearman.R
+Rscript repeat_CNV_visualization.R
+```
+
+
+## HXT13
+```bash
+mkdir -p HXT13
+cd HXT13
+
+# 整理坐标信息
+python3 scripts/HXT13_location.py
+# 提取每个 clade 的代表菌株
+python3 scripts/HXT13_select_strain.py
+
+# MCScanX
+python3 scripts/MCScanX_gff.py
+
+tail -n +2 HXT13/HXT13_MCScanX_selected_strains.tsv | cut -f2 | sort -u | while read strain
+do
+    echo "Processing $strain"
+
+    faa="../protein/${strain}.faa"
+    work="HXT13/MCScanX/${strain}"
+
+    if [ ! -f "$faa" ]; then
+        echo "Missing protein: $faa"
+        continue
+    fi
+
+    if [ ! -f "${work}/${strain}.gff" ]; then
+        echo "Missing MCScanX gff: ${work}/${strain}.gff"
+        continue
+    fi
+
+    makeblastdb \
+        -in "$faa" \
+        -dbtype prot \
+        -out "${work}/${strain}_db" \
+        >/dev/null
+
+    blastp \
+        -query "$faa" \
+        -db "${work}/${strain}_db" \
+        -evalue 1e-10 \
+        -max_target_seqs 5 \
+        -outfmt 6 \
+        -num_threads 8 \
+        > "${work}/${strain}.blast"
+
+done
+
+for f in HXT13/MCScanX/*; do
+    [ -d "$f" ] || continue
+    strain=$(basename "$f")
+    prefix="$f/$strain"
+
+    echo "Processing $strain"
+
+    MCScanX "$prefix"
+    duplicate_gene_classifier "$prefix"
+done
+
+# 寻找对应回 HXT13 的复制类型
+python3 scripts/HXT13_gene_type.py
+
+
+
+# 寻找每一个菌株 HXT13 基因的上下游 5 个基因
+python3 scripts/left_right_5.py
+
+# 生成全基因组 RBH 对应表
+mkdir -p RBH/blastdb
+mkdir -p RBH/blast
+
+makeblastdb \
+    -in S288C.faa \
+    -dbtype prot \
+    -out RBH/blastdb/S288C
+
+# 双向 blastp 并提取结果
+bash scripts/RBH_blastp.sh
+python3 scripts/RBH_extract_top5.py
+
+# 将含上下游 5 个基因的表中的基因名对应到 S288C
+python3 scripts/map_to_S288C_HXT13.py
+
+```
+
+## 发现 HGT
+```bash
+# 截取相关文件内容
+awk -F'\t' 'BEGIN{OFS="\t"}
+NR==FNR {g[$1]=1; next}
+FNR==1 {
+  printf "%s",$1
+  for(i=2;i<=NF;i++) if($i in g){keep[i]=1; printf OFS "%s",$i}
+  print ""
+  next
+}
+{
+  printf "%s",$1
+  for(i=2;i<=NF;i++) if(keep[i]) printf OFS "%s",$i
+  print ""
+}' ../../HGT/genes.lst 859strains_copy_num_S288C.tsv > ../../HGT/selected_genes_copy_num.tsv
+
+awk -F'\t' 'NR==FNR{g[$1]=1; next} FNR==1 || $1 in g' ../HGT/genes.lst S288C_HXT_summary_matrix.tsv > ../HGT/selected_HXT_summary_matrix..tsv
+
+# 筛选提取 CN > 0
+python3 scripts/select_CN.py
+
+# 筛选提取 CN > 0 的位置坐标
+python3 scripts/select_hit.py
+
+# 提取对应的蛋白序列并按 S228C 基因名拆分
+python3 scripts/find_protein.py
+
+mkdir -p protein
+python3 scripts/split_protein.py
+ mv *.faa protein/
+
+# 建库（每个物种一个蛋白序列，共 172 个）
+mkdir -p db
+cd db
+
+datasets summary genome taxon 147537 \
+  --annotated \
+  --exclude-atypical \
+  --as-json-lines \
+  > Saccharomycotina_all.jsonl
+
+dataformat tsv genome \
+  --inputfile Saccharomycotina_all.jsonl \
+  --elide-header \
+  --fields accession,organism-name,organism-tax-id,source_database,assminfo-refseq-category,assminfo-level,annotinfo-status,annotinfo-busco-complete,assmstats-scaffold-n50,assmstats-contig-n50,assminfo-release-date \
+  > Saccharomycotina_all.tsv
+
+python3 scripts/select_one_assembly_per_species.py
+
+datasets download genome accession \
+  --inputfile Saccharomycotina_one_per_species.accessions.txt \
+  --include protein \
+  --dehydrated \
+  --filename Saccharomycotina_one_per_species.zip
+
+unzip Saccharomycotina_one_per_species.zip -d Saccharomycotina_db
+
+datasets rehydrate \
+  --directory Saccharomycotina_db
+
+python3 scripts/protein_merge.py
+
+makeblastdb \
+  -in Saccharomycotina_one_per_species.faa \
+  -dbtype prot \
+  -parse_seqids \
+  -out Saccharomycotina_species_db \
+  -title "Saccharomycotina one proteome per species"
+
+# blastp 初步筛选
+mkdir -p blastp
+for f in protein/*.faa; do
+    name=$(basename "$f" .faa)
+
+    blastp \
+      -query "$f" \
+      -db db/Saccharomycotina_species_db \
+      -evalue 1e-10 \
+      -max_target_seqs 200 \
+      -seg yes \
+      -outfmt "6 qseqid sseqid pident length qlen slen qcovs evalue bitscore" \
+      -num_threads 8 \
+      > blastp/"${name}_Saccharomycotina.tsv"
+
+    echo "Finished: $f"
+done
+
+python3 scripts/add_species.py
+
+# 基因树
+python3 scripts/protein_search.py
+
+for gene in ITR2 MAL11 STL1 GIT1; do
+    hnsm some \
+      db/Saccharomycotina_one_per_species.faa \
+      tree_input/${gene}.ids \
+      > tree_input/${gene}_homologs.faa
+done
+
+for f in tree_input/*_homologs.faa; do
+    name=$(basename "$f" _homologs.faa)
+
+    awk '
+    /^>/ {
+    acc=$1
+    sub(/^>/, "", acc)
+
+    species=$0
+
+    if (species ~ /\]$/ && species ~ /\[/) {
+        sub(/^.*\[/, "", species)
+        gsub(/[\[\]]/, "", species)
+        gsub(/[[:space:]]+/, "_", species)
+        print ">" species "|" acc
+    } else {
+        print ">" acc
+    }
+    next
+    }
+    {print}
+    ' "$f" > tree_input/"${name}_homologs_renamed.faa"
+
+    echo "Finished: $f"
+done
+
+for gene in ITR2 MAL11 STL1 GIT1; do
+    cat \
+      protein/${gene}.faa \
+      tree_input/${gene}_homologs_renamed.faa \
+      > tree_input/${gene}_tree.faa
+done
+
+mkdir -p tree
+for f in tree_input/*_tree.faa; do
+    name=$(basename "$f" _tree.faa)
+    mafft --auto "$f" > tree_input/"${name}_aligned.fasta"
+    trimal -in tree_input/"${name}_aligned.fasta" -out tree/"${name}_trimmed.fasta" -automated1
+    iqtree3 -s tree/"${name}_trimmed.fasta" -m MFP -bb 1000 -nt AUTO
+done
 ```
