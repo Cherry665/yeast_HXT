@@ -1313,228 +1313,62 @@ Rscript repeat_CNV_visualization.R
 ```
 
 
-## HXT13
+## 拷贝数鉴定（分步_亚家族）
 ```bash
-mkdir -p HXT13
-cd HXT13
+# 提取最佳映射，并寻找新序列
+python3 scripts/build_annotation_dict.py
 
-# 整理坐标信息
-python3 scripts/HXT13_location.py
-# 提取每个 clade 的代表菌株
-python3 scripts/HXT13_select_strain.py
+# 形成矩阵
+python3 scripts/matrix.py
 
-# MCScanX
-python3 scripts/MCScanX_gff.py
 
-tail -n +2 HXT13/HXT13_MCScanX_selected_strains.tsv | cut -f2 | sort -u | while read strain
+# 处理较短和较长序列
+# 提取序列坐标信息等
+python3 scripts/removed_gene_coordinates.py
+
+# blastp
+makeblastdb -in S288C_HXT.fa -dbtype prot -out db/S288C_HXT_db
+blastp \
+  -query removed_46.fa \
+  -db db/S288C_HXT_db \
+  -evalue 1e-10 \
+  -max_target_seqs 34 \
+  -max_hsps 20 \
+  -outfmt "6 qseqid sseqid pident length qlen slen qstart qend sstart send evalue bitscore" \
+  > removed_46_vs_S288C.tsv
+
+# tblastn 看是否对应真实基因组拷贝
+mkdir -p tblastndb
+while read -r strain
 do
-    echo "Processing $strain"
-
-    faa="../protein/${strain}.faa"
-    work="HXT13/MCScanX/${strain}"
-
-    if [ ! -f "$faa" ]; then
-        echo "Missing protein: $faa"
-        continue
-    fi
-
-    if [ ! -f "${work}/${strain}.gff" ]; then
-        echo "Missing MCScanX gff: ${work}/${strain}.gff"
-        continue
-    fi
-
+    fa="/home/cherry/yeast/genomes/${strain}.fna"
     makeblastdb \
-        -in "$faa" \
-        -dbtype prot \
-        -out "${work}/${strain}_db" \
-        >/dev/null
+        -in "$fa" \
+        -dbtype nucl \
+        -parse_seqids \
+        -out "tblastndb/${strain}"
+done < ../rep_strains.lst
 
-    blastp \
-        -query "$faa" \
-        -db "${work}/${strain}_db" \
+mkdir -p tblastn_results
+while read -r strain
+do
+    tblastn \
+        -query S288C_HXT.fa \
+        -db "tblastndb/${strain}" \
         -evalue 1e-10 \
-        -max_target_seqs 5 \
-        -outfmt 6 \
+        -max_target_seqs 100 \
+        -max_hsps 100 \
+        -seg yes \
         -num_threads 8 \
-        > "${work}/${strain}.blast"
-
-done
-
-for f in HXT13/MCScanX/*; do
-    [ -d "$f" ] || continue
-    strain=$(basename "$f")
-    prefix="$f/$strain"
-
-    echo "Processing $strain"
-
-    MCScanX "$prefix"
-    duplicate_gene_classifier "$prefix"
-done
-
-# 寻找对应回 HXT13 的复制类型
-python3 scripts/HXT13_gene_type.py
+        -outfmt "6 qseqid sseqid pident length qlen qstart qend sstart send sframe evalue bitscore" \
+        > "tblastn_results/${strain}_vs_S288C_tblastn.tsv"
+done < ../rep_strains.lst
 
 
 
-# 寻找每一个菌株 HXT13 基因的上下游 5 个基因
-python3 scripts/left_right_5.py
 
-# 生成全基因组 RBH 对应表
-mkdir -p RBH/blastdb
-mkdir -p RBH/blast
 
-makeblastdb \
-    -in S288C.faa \
-    -dbtype prot \
-    -out RBH/blastdb/S288C
 
-# 双向 blastp 并提取结果
-bash scripts/RBH_blastp.sh
-python3 scripts/RBH_extract_top5.py
 
-# 将含上下游 5 个基因的表中的基因名对应到 S288C
-python3 scripts/map_to_S288C_HXT13.py
 
-```
-
-## 发现 HGT
-```bash
-# 截取相关文件内容
-awk -F'\t' 'BEGIN{OFS="\t"}
-NR==FNR {g[$1]=1; next}
-FNR==1 {
-  printf "%s",$1
-  for(i=2;i<=NF;i++) if($i in g){keep[i]=1; printf OFS "%s",$i}
-  print ""
-  next
-}
-{
-  printf "%s",$1
-  for(i=2;i<=NF;i++) if(keep[i]) printf OFS "%s",$i
-  print ""
-}' ../../HGT/genes.lst 859strains_copy_num_S288C.tsv > ../../HGT/selected_genes_copy_num.tsv
-
-awk -F'\t' 'NR==FNR{g[$1]=1; next} FNR==1 || $1 in g' ../HGT/genes.lst S288C_HXT_summary_matrix.tsv > ../HGT/selected_HXT_summary_matrix..tsv
-
-# 筛选提取 CN > 0
-python3 scripts/select_CN.py
-
-# 筛选提取 CN > 0 的位置坐标
-python3 scripts/select_hit.py
-
-# 提取对应的蛋白序列并按 S228C 基因名拆分
-python3 scripts/find_protein.py
-
-mkdir -p protein
-python3 scripts/split_protein.py
- mv *.faa protein/
-
-# 建库（每个物种一个蛋白序列，共 172 个）
-mkdir -p db
-cd db
-
-datasets summary genome taxon 147537 \
-  --annotated \
-  --exclude-atypical \
-  --as-json-lines \
-  > Saccharomycotina_all.jsonl
-
-dataformat tsv genome \
-  --inputfile Saccharomycotina_all.jsonl \
-  --elide-header \
-  --fields accession,organism-name,organism-tax-id,source_database,assminfo-refseq-category,assminfo-level,annotinfo-status,annotinfo-busco-complete,assmstats-scaffold-n50,assmstats-contig-n50,assminfo-release-date \
-  > Saccharomycotina_all.tsv
-
-python3 scripts/select_one_assembly_per_species.py
-
-datasets download genome accession \
-  --inputfile Saccharomycotina_one_per_species.accessions.txt \
-  --include protein \
-  --dehydrated \
-  --filename Saccharomycotina_one_per_species.zip
-
-unzip Saccharomycotina_one_per_species.zip -d Saccharomycotina_db
-
-datasets rehydrate \
-  --directory Saccharomycotina_db
-
-python3 scripts/protein_merge.py
-
-makeblastdb \
-  -in Saccharomycotina_one_per_species.faa \
-  -dbtype prot \
-  -parse_seqids \
-  -out Saccharomycotina_species_db \
-  -title "Saccharomycotina one proteome per species"
-
-# blastp 初步筛选
-mkdir -p blastp
-for f in protein/*.faa; do
-    name=$(basename "$f" .faa)
-
-    blastp \
-      -query "$f" \
-      -db db/Saccharomycotina_species_db \
-      -evalue 1e-10 \
-      -max_target_seqs 200 \
-      -seg yes \
-      -outfmt "6 qseqid sseqid pident length qlen slen qcovs evalue bitscore" \
-      -num_threads 8 \
-      > blastp/"${name}_Saccharomycotina.tsv"
-
-    echo "Finished: $f"
-done
-
-python3 scripts/add_species.py
-
-# 基因树
-python3 scripts/protein_search.py
-
-for gene in ITR2 MAL11 STL1 GIT1; do
-    hnsm some \
-      db/Saccharomycotina_one_per_species.faa \
-      tree_input/${gene}.ids \
-      > tree_input/${gene}_homologs.faa
-done
-
-for f in tree_input/*_homologs.faa; do
-    name=$(basename "$f" _homologs.faa)
-
-    awk '
-    /^>/ {
-    acc=$1
-    sub(/^>/, "", acc)
-
-    species=$0
-
-    if (species ~ /\]$/ && species ~ /\[/) {
-        sub(/^.*\[/, "", species)
-        gsub(/[\[\]]/, "", species)
-        gsub(/[[:space:]]+/, "_", species)
-        print ">" species "|" acc
-    } else {
-        print ">" acc
-    }
-    next
-    }
-    {print}
-    ' "$f" > tree_input/"${name}_homologs_renamed.faa"
-
-    echo "Finished: $f"
-done
-
-for gene in ITR2 MAL11 STL1 GIT1; do
-    cat \
-      protein/${gene}.faa \
-      tree_input/${gene}_homologs_renamed.faa \
-      > tree_input/${gene}_tree.faa
-done
-
-mkdir -p tree
-for f in tree_input/*_tree.faa; do
-    name=$(basename "$f" _tree.faa)
-    mafft --auto "$f" > tree_input/"${name}_aligned.fasta"
-    trimal -in tree_input/"${name}_aligned.fasta" -out tree/"${name}_trimmed.fasta" -automated1
-    iqtree3 -s tree/"${name}_trimmed.fasta" -m MFP -bb 1000 -nt AUTO
-done
 ```
