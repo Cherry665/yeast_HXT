@@ -1364,11 +1364,146 @@ do
         > "tblastn_results/${strain}_vs_S288C_tblastn.tsv"
 done < ../rep_strains.lst
 
+# 绘图
+python3 integrate_blastp_tblastn.py
+
+```
+
+
+## 短序列
+```bash
+# AFD
+# 整体（蛋白序列）
+mafft --auto AFD_S288C_HXT15.fa > AFD_S288C_HXT15.aln.fa
+python3 protein.py
+
+# 局部
+# 根据注释文件提取基因序列，并反向互补（负链）
+samtools faidx /home/cherry/yeast/genomes/AFD.fna AFD_chromosome4:15974-17677 > AFD_HXT15_genomic_region.fa
+samtools faidx ../S288C/S288C.fna chrIV:11657-13360 > S288C_HXT15_genomic_region.fa
+
+faops rc -n AFD_HXT15_genomic_region.fa AFD_HXT15_genomic_rc.fa
+faops rc -n S288C_HXT15_genomic_region.fa S288C_HXT15_genomic_rc.fa
+cat AFD_HXT15_genomic_rc.fa S288C_HXT15_genomic_rc.fa > AFD_S288C_HXT15_genomic_rc.fa 
+
+mafft --globalpair --maxiterate 1000 AFD_S288C_HXT15_genomic_rc.fa > AFD_S288C_HXT15_genomic_rc.aln.fa
+
+# 提取 stop 附近序列
+seqkit subseq -r 460:520 AFD_HXT15_genomic_rc.fa > AFD_stop1.fa
+seqkit subseq -r 460:520 S288C_HXT15_genomic_rc.fa > S288C_stop1.fa
+
+seqkit subseq -r 886:946 AFD_HXT15_genomic_rc.fa > AFD_stop2.fa
+seqkit subseq -r 886:946 S288C_HXT15_genomic_rc.fa > S288C_stop2.fa
+
+cat S288C_stop1.fa AFD_stop1.fa > stop1.fa
+mafft --auto stop1.fa > stop1.aln.fa
+cat S288C_stop2.fa AFD_stop2.fa > stop2.fa
+mafft --auto stop2.fa > stop2.aln.fa
+
+python3 specific_loc.py
 
 
 
+# 所有
+# 提取所有基因序列
+python3 scripts/extract_reconstructed_gene_sequences.py
+
+# miniprot
+mkdir -p result
+for protein in protein/S288C_*.fa
+do
+    gene=$(basename $protein .fa)
+
+    echo "Processing $gene"
+
+    for genome in genome/*_${gene#S288C_}.fa
+    do
+        strain=$(basename $genome .fa)
+
+        echo "$strain"
+
+        miniprot "$genome" "$protein" --gff > result/${strain}_${gene}.gff
+    done
+done
 
 
 
+```
+
+
+
+## stopcodon_frameshift
+```bash
+# 提取序列坐标信息等
+python3 scripts/removed_gene_coordinates.py
+
+# blastp
+makeblastdb -in S288C_HXT.fa -dbtype prot -out db/S288C_HXT_db
+blastp \
+  -query short_seqs.fa \
+  -db db/S288C_HXT_db \
+  -evalue 1e-10 \
+  -max_target_seqs 34 \
+  -max_hsps 20 \
+  -outfmt "6 qseqid sseqid pident length qlen slen qstart qend sstart send evalue bitscore" \
+  > short_seqs_S288C.tsv
+
+# tblastn 看是否对应真实基因组拷贝
+mkdir -p tblastndb
+while read -r strain
+do
+    fa="/home/cherry/yeast/genomes/${strain}.fna"
+    makeblastdb \
+        -in "$fa" \
+        -dbtype nucl \
+        -parse_seqids \
+        -out "tblastndb/${strain}"
+done < name.list
+
+mkdir -p tblastn_results
+while read -r strain
+do
+    tblastn \
+        -query S288C_HXT.fa \
+        -db "tblastndb/${strain}" \
+        -evalue 1e-10 \
+        -max_target_seqs 100 \
+        -max_hsps 100 \
+        -seg yes \
+        -num_threads 8 \
+        -outfmt "6 qseqid sseqid pident length qlen qstart qend sstart send sframe evalue bitscore" \
+        > "tblastn_results/${strain}_S288C_tblastn.tsv"
+done < name.list
+
+# 整合结果
+python3 integrate_blastp_tblastn.py
+
+# 生成 miniprot 输入的菌株基因序列文件
+mkdir -p miniprot_input_genome
+python3 scripts/miniprot_input_coordinates.py
+
+# 生成 miniprot 输入的 S288C 蛋白序列文件
+mkdir -p miniprot_input_protein
+faops split-name S288C_HXT.fa miniprot_input_protein
+
+# miniprot
+mkdir -p miniprot_result
+for protein in miniprot_input_protein/S288C_*.fa
+do
+    gene=$(basename $protein .fa)
+
+    echo "Processing $gene"
+
+    for genome in miniprot_input_genome/*_${gene}.fa
+    do
+        strain=$(basename $genome _${gene}.fa)
+        miniprot "$genome" "$protein" --gff > miniprot_result/${strain}_${gene}.gff 2>/dev/null
+    done
+done
+
+cat miniprot_result/*.gff > miniprot_result/1_all_result.gff
+# python3 scripts/miniprot_result_type.py
+python3 scripts/miniprot_mutation_matrix.py
+Rscript tree.R
 
 ```
