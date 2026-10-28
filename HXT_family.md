@@ -573,7 +573,7 @@ for list_file in lists/*.lst; do
     clade=$(basename "$list_file" .lst)
 
     parallel -j 24 --linebuffer --bar '
-        python scripts/lift_coords.py "repeat/'"$clade"'/{}/{}.tsv" "repeat/'"$clade"'/{}/{}_lift.tsv"
+        python3 scripts/lift_coords.py "repeat/'"$clade"'/{}/{}.tsv" "repeat/'"$clade"'/{}/{}_lift.tsv"
     ' :::: "$list_file"
 done
 
@@ -582,7 +582,7 @@ for list_file in lists/*.lst; do
     clade=$(basename "$list_file" .lst)
 
     parallel -j 24 --linebuffer --bar '
-        python scripts/hit_merge.py -i "repeat/'"$clade"'/{}/{}_lift.tsv" -o "repeat/'"$clade"'/{}/{}_merge.tsv"
+        python3 scripts/hit_merge.py -i "repeat/'"$clade"'/{}/{}_lift.tsv" -o "repeat/'"$clade"'/{}/{}_merge.tsv"
     ' :::: "$list_file"
 done
 
